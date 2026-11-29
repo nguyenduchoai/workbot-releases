@@ -1,0 +1,43 @@
+name: Publish verified WorkBOT 0.1.161 macOS files to draft
+on:
+  push:
+    branches: [codex/transfer-mac-0161]
+permissions:
+  contents: write
+jobs:
+  attach:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        set: [arm64, x64, feed]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify macOS downloads and attach to draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SET: ${{ matrix.set }}
+        run: |
+          set -euo pipefail
+          test "$(gh api repos/nguyenduchoai/workbot-releases/releases/462457461 --jq '.draft and .tag_name=="v0.1.161"')" = true
+          manifest="checksums/mac-0161-$SET.sha256"
+          mkdir packages
+          while read -r expected name; do
+            test -n "$name"
+            case "$name" in
+              WorkBOT-0.1.161-arm64.*|WorkBOT-0.1.161-x64.*|latest-mac.yml) ;;
+              *) exit 1 ;;
+            esac
+            [[ "$name" != */* && "$expected" =~ ^[0-9a-f]{64}$ ]]
+            current=$(gh api repos/nguyenduchoai/workbot-releases/releases/462457461/assets --paginate --jq ".[]| select(.name == \"$name\") | .digest")
+            if [[ -n "$current" ]]; then
+              test "$current" = "sha256:$expected"
+              continue
+            fi
+            curl --proto '=https' --proto-redir '=https' -fLsS --retry 4 --max-time 1200 -o "packages/$name" "https://workbot.vn/downloads/v0.1.161/$name"
+            echo "$expected  packages/$name" | sha256sum --check --status
+            gh release upload v0.1.161 "packages/$name" --repo nguyenduchoai/workbot-releases
+          done < "$manifest"
