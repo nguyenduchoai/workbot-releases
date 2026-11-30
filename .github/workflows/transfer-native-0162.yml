@@ -1,0 +1,164 @@
+name: Verify and transfer WorkBOT 0.1.162 native installers
+on:
+  push:
+    branches: [codex/transfer-native-0162]
+permissions:
+  contents: write
+jobs:
+  transfer:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows
+            runner: windows-2022
+          - platform: linux
+            runner: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GROUP: ${{ matrix.platform }}
+      GH_REPO: nguyenduchoai/workbot-releases
+    steps:
+      - name: Fetch and verify the selected installers
+        env:
+          ASSETS: ${{ secrets.WB_NATIVE_INSTALLERS_0162 }}
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib, json, os, pathlib, re, subprocess
+          def digest_file(f):
+              h=hashlib.sha256()
+              for block in iter(lambda:f.read(1<<20),b""):
+                  h.update(block)
+              return h.hexdigest()
+          rows=json.loads(os.environ["ASSETS"])[os.environ["GROUP"]]
+          required = {
+              "windows": {"latest.yml","WorkBOT-0.1.162-setup.exe","WorkBOT-0.1.162-setup.exe.blockmap","WorkBOT-0.1.162-windows-x64.zip"},
+              "linux": {"latest-linux.yml","WorkBOT-0.1.162-amd64.deb","WorkBOT-0.1.162-x86_64.AppImage"}
+          }[os.environ["GROUP"]]
+          optional = {"WorkBOT-0.1.162-x86_64.AppImage.blockmap"} if os.environ["GROUP"]=="linux" else set()
+          names = {row["name"] for row in rows}
+          if not required <= names or not names <= required | optional or len(rows) != len(names):
+              raise SystemExit("Incomplete platform asset set")
+          for row in rows:
+              name=row["name"]
+              if not row["url"].startswith("https://release-assets.githubusercontent.com/"):
+                  raise SystemExit("Invalid download host")
+              p=pathlib.Path(name)
+              result=subprocess.run(["curl","--silent","--fail","--location","--retry","3","-o",str(p),row["url"]])
+              if result.returncode:
+                  raise SystemExit("Download failed")
+              with p.open("rb") as f:
+                  d="sha256:"+digest_file(f)
+              if d != row["digest"] or p.stat().st_size != row["size"]:
+                  raise SystemExit("Digest or size mismatch")
+              print(name,d,flush=True)
+          PY
+      - name: Report Windows installer signature
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $signature = Get-AuthenticodeSignature -FilePath 'WorkBOT-0.1.162-setup.exe'
+          Write-Output "NSIS Authenticode status = $($signature.Status)"
+      - name: Validate installer hashes against updater metadata
+        shell: bash
+        run: |
+          python - <<'PYVERIFY'
+          import base64, hashlib, os, pathlib, re
+          yaml = pathlib.Path("latest.yml" if os.environ["GROUP"] == "windows" else "latest-linux.yml")
+          raw = yaml.read_text(encoding="utf-8")
+          assert re.search(r"(?m)^version: 0\.1\.162$",raw)
+          first, entries = None, []
+          for block in raw.split("  - url: ")[1:]:
+              lines = block.splitlines()
+              name = lines[0].strip()
+              assert pathlib.Path(name).name == name and name.startswith("WorkBOT-0.1.162-"),name
+              p = pathlib.Path(name)
+              if not p.is_file() and name.endswith(".rpm") and os.environ["GROUP"] == "linux":
+                  raw = re.sub(r"(?m)^  - url: " + re.escape(name) + r"\n(?:    [^\n]+\n)*","",raw)
+                  print("Kept Linux update feed scoped to distributed AppImage and Debian installers.")
+                  continue
+              sha = re.search(r"(?m)^    sha512: ([^\n]+)",block).group(1).strip()
+              size = int(re.search(r"(?m)^    size: (\d+)",block).group(1))
+              assert size == p.stat().st_size,name
+              h = hashlib.sha512()
+              with p.open("rb") as f:
+                  for chunk in iter(lambda:f.read(1<<20),b""):
+                      h.update(chunk)
+              assert base64.b64encode(h.digest()).decode()==sha,name
+              first = first or (name, sha)
+              entries.append(name)
+          assert first and re.search(r"(?m)^path: (.+)$",raw).group(1).strip() == first[0]
+          assert re.search(r"(?m)^sha512: (.+)$",raw).group(1).strip() == first[1]
+          assert set(entries) == ({"WorkBOT-0.1.162-setup.exe"} if os.environ["GROUP"]=="windows" else {"WorkBOT-0.1.162-amd64.deb","WorkBOT-0.1.162-x86_64.AppImage"})
+          if yaml.read_text(encoding="utf-8") != raw:
+              yaml.write_text(raw,encoding="utf-8")
+          PYVERIFY
+      - name: Verify clean first launch of packaged server
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GROUP" == "windows" ]]; then
+            7z x -y -ounpacked WorkBOT-0.1.162-*.zip > /dev/null
+          else
+            dpkg-deb -x WorkBOT-0.1.162-*.deb unpacked
+          fi
+          python - <<'PYCODE'
+          import json, os, pathlib, socket, subprocess, tempfile, time, urllib.request
+          from urllib.error import URLError
+          root=pathlib.Path("unpacked").resolve()
+          server,=root.rglob("resources/server/index.js")
+          res=server.parent.parent
+          win=os.name=="nt"
+          exe=res.parent/("WorkBOT.exe" if win else "workbot")
+          assert exe.is_file(),exe
+          home=pathlib.Path(tempfile.mkdtemp())
+          with socket.socket() as s:
+              s.bind(("127.0.0.1",0))
+              port=s.getsockname()[1]
+          env={k:v for k,v in os.environ.items() if k.upper() in {"PATH","SYSTEMROOT","TEMP","TMP","WINDIR","LANG"}}
+          env.update(HOME=str(home),USERPROFILE=str(home),APPDATA=str(home/"appdata"),LOCALAPPDATA=str(home/"local"),
+              ELECTRON_RUN_AS_NODE="1",OMB_DATA_DIR=str(home),OMB_PORT=str(port),OMB_WEBHOOK_PORT="0",WORKBOT_LAN_PORT="0",WORKBOT_UDP_PORT="0",
+              OMB_STATIC_DIR=str(res/"ui"))
+          p=subprocess.Popen([str(exe),str(server)],env=env,cwd=home)
+          def api(path):
+              with urllib.request.urlopen("http://127.0.0.1:"+str(port)+path,timeout=20) as r:
+                  return json.load(r)
+          try:
+              for attempt in range(90):
+                  if p.poll() is not None:
+                      raise RuntimeError("Packaged server exited unexpectedly: "+str(p.returncode))
+                  try:
+                      api("/api/health")
+                      break
+                  except (URLError,TimeoutError):
+                      time.sleep(1)
+              assert api("/.well-known/openmausbot/environment")["version"]=="0.1.162"
+              initial=api("/api/workbot/overview?kb_id=main")
+              for k in ("accounts","contacts","report_groups","group_bridges","recent_messages"):
+                  assert initial["zalo_git_orchestrator"][k]==[],k
+              for k in ("notes","tables","sources"):
+                  assert initial["okdb"][k]==[],k
+              assert api("/api/workbot/zalo-git/priority-reports")["reports"]==[]
+              print("Verified native packaged server 0.1.162 with empty profile.")
+          finally:
+              p.kill()
+              p.wait(20)
+          PYCODE
+      - name: Upload to checked draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh api repos/nguyenduchoai/workbot-releases/releases/462786504 --jq '.draft')" = true
+          test "$(gh api repos/nguyenduchoai/workbot-releases/releases/462786504 --jq '.tag_name')" = v0.1.162
+          if [[ "$GROUP" == "windows" ]]; then
+            cp WorkBOT-0.1.162-setup.exe Workbot-Windows-x64.exe
+            gh release upload v0.1.162 WorkBOT-0.1.162-* Workbot-Windows-x64.exe latest.yml --clobber
+          else
+            cp WorkBOT-0.1.162-amd64.deb Workbot-Linux-amd64.deb
+            cp WorkBOT-0.1.162-x86_64.AppImage Workbot-Linux-x64.AppImage
+            gh release upload v0.1.162 WorkBOT-0.1.162-* Workbot-Linux-amd64.deb Workbot-Linux-x64.AppImage latest-linux.yml --clobber
+          fi
